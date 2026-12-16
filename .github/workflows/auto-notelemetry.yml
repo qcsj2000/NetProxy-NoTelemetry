@@ -22,8 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      # 一个接一个跑：先正式版，后每夜版。GitHub 大致按创建先后排列，后建的在前，
-      # 这样每夜版会排在正式版上面，和官方一致
+      # 一个接一个跑：先正式版，后每夜版
       max-parallel: 1
       matrix:
         # 指定了版本号就只构建这一个版本；留空时构建最新正式版和每夜版
@@ -49,7 +48,6 @@ jobs:
           fi
           [ -n "$tag" ] || { echo "原仓库没有找到 ${{ matrix.channel }} 的 release"; exit 1; }
           echo "官方版本: $tag"
-          # 安装包形如 NetProxy_v8.6.2_1090.zip
           gh release download "$tag" --repo "$repo" --pattern 'NetProxy_*.zip' --dir official \
             || { echo "原仓库 $tag 里没有 NetProxy_*.zip"; exit 1; }
           ls -la official
@@ -93,14 +91,8 @@ jobs:
         id: chk
         run: |
           sha="${{ steps.commit.outputs.sha }}"
-          if [ "${{ matrix.channel }}" = nightly ]; then
-            name="nightly-${sha:0:7}"
-          else
-            name="${{ steps.up.outputs.tag }}"
-          fi
-          # release 的 tag 跟官方一致：正式版是 v8.7.0，每夜版固定是 nightly
+          # release 的 tag 跟官方一致：正式版是 v8.8.0，每夜版固定是 nightly
           rel="${{ steps.up.outputs.tag }}"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "rel=$rel" >> "$GITHUB_OUTPUT"
           if [ "${{ inputs.force }}" = true ]; then
             echo "强制重建 $rel"
@@ -108,8 +100,19 @@ jobs:
             # 正式版：tag 已存在就算处理过；每夜版：还要看已发布的是不是同一个源码提交
             if [ "${{ matrix.channel }}" != nightly ] \
               || gh release view "$rel" --repo "$GITHUB_REPOSITORY" --json body -q .body | grep -q "$sha"; then
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              echo "已经处理过 $rel"
+              # 每夜版即使没有新提交，只要有正式版排到了它上面，也重新发布一次
+              behind=false
+              if [ "${{ matrix.channel }}" = nightly ]; then
+                mine="$(gh release view "$rel" --repo "$GITHUB_REPOSITORY" --json createdAt -q .createdAt)"
+                newest="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-pre-releases --exclude-drafts --limit 100 --json createdAt -q '.[].createdAt' | sort | tail -1)"
+                [[ "$newest" > "$mine" ]] && behind=true
+              fi
+              if [ "$behind" = true ]; then
+                echo "有正式版排在每夜版上面，重新发布 $rel"
+              else
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                echo "已经处理过 $rel"
+              fi
             fi
           fi
 
@@ -124,183 +127,21 @@ jobs:
         if: steps.chk.outputs.skip != 'true'
         with:
           go-version-file: upstream/src/native/netproxy/go.mod
+          cache: false
 
-      - name: 删除统计代码
-        id: strip
+      - name: 把统计代码换成空实现
         if: steps.chk.outputs.skip != 'true'
         working-directory: upstream/src/native/netproxy
         run: |
-          cat > "$RUNNER_TEMP/strip_telemetry.py" <<'PY'
-          #!/usr/bin/env python3
-          """删除 NetProxy 源码里的统计代码：telemetry 包及所有调用点。任何一处对不上就报错退出（由调用方回退到空实现）。"""
-          import os, re, shutil, sys
-
-          root = sys.argv[1]  # .../src/native/netproxy
-          def P(*a): return os.path.join(root, *a)
-
-          def edit(path, subs):
-              s = open(path, encoding='utf-8').read()
-              for old, new in subs:
-                  if s.count(old) != 1:
-                      sys.exit(f"对不上: {path}: {old[:60]!r} (出现 {s.count(old)} 次)")
-                  s = s.replace(old, new, 1)
-              open(path, 'w', encoding='utf-8').write(s)
-
-          # 1. 删掉 telemetry 包
-          shutil.rmtree(P('internal', 'telemetry'))
-
-          # 2. app.go
-          edit(P('internal', 'module', 'app.go'), [
-              ('\t"github.com/Fanju6/NetProxy-Magisk/src/native/netproxy/internal/telemetry"\n', ''),
-              ('\tTelemetry          *telemetry.Reporter\n', ''),
-              ('\t\tTelemetry:      telemetry.New(layout),\n', ''),
-              ('''	if options.Telemetry != nil {
-          		workerOptions.Telemetry = options.Telemetry
-          		workerOptions.CoreRunning = func() bool {
-          			state, err := ReadServiceState(options.StateFile)
-          			return err == nil && state.State == "ready" && state.PID > 0 && service.FindProcess(options.SingBoxPath, int(state.PID)) == int(state.PID)
-          		}
-          	}
-          ''', ''),
-              ('''// RecordActivity 仅记录公共客户端的活跃；停服入口不能为统计重新启动 Worker。
-          func RecordActivity(ctx context.Context, options Options, startWorker bool) {
-          	if options.Telemetry == nil || ctx.Err() != nil {
-          		return
-          	}
-          	if added, err := options.Telemetry.RecordActive(time.Now()); added && err == nil {
-          		options.Telemetry.Notify()
-          		if startWorker {
-          			_ = EnsureWorker(ctx, options)
-          		}
-          	}
-          }
-
-          ''', ''),
-          ])
-
-          # 3. lifecycle.go
-          edit(P('internal', 'module', 'lifecycle.go'), [
-              ('''	attemptedAt := time.Now()
-          	stage := "launch"
-          	defer func() {
-          		if ctx.Err() == nil {
-          			_ = options.Telemetry.RecordStart(time.Now(), time.Since(attemptedAt), stage, err == nil)
-          		}
-          	}()
-          ''', ''),
-          ])
-          # stage 变量只用于上报：删掉所有 stage = "..." 赋值
-          lp = P('internal', 'module', 'lifecycle.go')
-          s = open(lp, encoding='utf-8').read()
-          s, n = re.subn(r'(?m)^\tstage = "(?:cgroup|state|ready|mode)"\n', '', s)
-          if n != 5: sys.exit(f"对不上: lifecycle.go stage 赋值应有 5 处，实际 {n}")
-          if re.search(r'\bstage\b', s.split('func startPreparedService')[1].split('\n}\n')[0]):
-              sys.exit("对不上: lifecycle.go 里 stage 还有别的用途")
-          open(lp, 'w', encoding='utf-8').write(s)
-
-          # 4. internal_worker.go
-          edit(P('cmd', 'netproxyctl', 'internal_worker.go'), [
-              ('\t"github.com/Fanju6/NetProxy-Magisk/src/native/netproxy/internal/service"\n', ''),
-          ])
-          ip = P('cmd', 'netproxyctl', 'internal_worker.go')
-          s = open(ip, encoding='utf-8').read()
-          m = re.search(r'\tif moduleOptions\.Telemetry != nil \{\n.*?\n\t\}\n', s, re.S)
-          if not m or 'FindProcess' not in m.group(0) or m.group(0).count('\n\t}\n') != 1 and False: sys.exit("对不上: internal_worker.go Telemetry 块")
-          s = s.replace(m.group(0), '', 1)
-          open(ip, 'w', encoding='utf-8').write(s)
-
-          # 5. main.go：不再记录活跃
-          edit(P('cmd', 'netproxyctl', 'main.go'), [
-              ('''	if status != 2 && !skipActivity(args) {
-          		stop := len(args) > 1 && args[0] == "service" && (args[1] == "stop" || args[1] == "toggle")
-          		moduleapp.RecordActivity(commandCtx, c.options, !stop)
-          	}
-          ''', ''),
-          ])
-
-          # 6. httpapi/server.go
-          edit(P('internal', 'httpapi', 'server.go'), [
-              ('''		if pattern != "GET /api/v1/info" && pattern != "POST /api/v1/auth/provision" && !strings.Contains(pattern, "/android/") {
-          			moduleapp.RecordActivity(ctx, s.options, false)
-          		}
-          ''', ''),
-          ])
-
-          # 7. worker.go / process.go
-          edit(P('internal', 'worker', 'worker.go'), [
-              ('''	Telemetry               interface {
-          		Run(context.Context, func() bool, func())
-          		Notify()
-          	}
-          ''', ''),
-              ('''	var telemetryDone chan struct{}
-          	if options.Telemetry != nil {
-          		telemetryDone = make(chan struct{})
-          		go func() {
-          			defer close(telemetryDone)
-          			options.Telemetry.Run(background, options.CoreRunning, func() {
-          				logWorker(logger, "WARN", "telemetry.upload", "waiting", "设备统计暂未完成，将稍后重试")
-          			})
-          		}()
-          	}
-          ''', ''),
-              ('''		if telemetryDone != nil {
-          			<-telemetryDone
-          		}
-          ''', ''),
-              ('!networkWatchEnabled && options.Telemetry == nil && options.APIConfig', '!networkWatchEnabled && options.APIConfig'),
-              ('''				if options.Telemetry != nil {
-          					options.Telemetry.Notify()
-          				}
-          ''', ''),
-          ])
-          edit(P('internal', 'worker', 'process.go'), [
-              ('err != nil && options.Telemetry == nil && options.APIConfig', 'err != nil && options.APIConfig'),
-              ('options.NetworkEvaluate != nil) && options.Telemetry == nil && options.APIConfig', 'options.NetworkEvaluate != nil) && options.APIConfig'),
-          ])
-          edit(P('internal', 'paths', 'paths.go'), [
-              ('''// TelemetryState 返回不参与配置编辑与日志导出的设备统计状态。
-          func (l Layout) TelemetryState() string { return filepath.Join(l.Config(), "telemetry", "state.json") }
-
-          // TelemetryLock 返回目录热切换期间仍保持同一 inode 的统计锁。
-          func (l Layout) TelemetryLock() string { return filepath.Join(l.DevRoot(), "telemetry.lock.flock") }
-
-          ''', ''),
-          ])
-          print("统计代码已删除")
-          PY
           if [ ! -d internal/telemetry ]; then
-            echo "::notice::这个版本的源码里没有统计代码，无需删除"
-            echo "mode=none" >> "$GITHUB_OUTPUT"
+            # 目录不在不代表没有统计（可能只是挪了位置），后面还会检查产物
+            echo "::warning::没找到 internal/telemetry，跳过替换"
             exit 0
           fi
-          # 先留一份原始源码，整体删除编译不过时可以退回
-          cp -r . "$RUNNER_TEMP/netproxy.orig"
-          if python3 -I "$RUNNER_TEMP/strip_telemetry.py" .; then
-            echo "mode=full" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::整体删除统计代码没对上官方源码，改用空实现"
-            rm -rf ./* && cp -r "$RUNNER_TEMP/netproxy.orig/." .
-            echo "mode=stub" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: 编译（不注入统计凭据）
-        if: steps.chk.outputs.skip != 'true'
-        working-directory: upstream/src/native/netproxy
-        env:
-          GOOS: android
-          GOARCH: arm64
-          CGO_ENABLED: "0"
-        run: |
-          build() {
-            go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/netproxyctl" ./cmd/netproxyctl \
-              || GOEXPERIMENT=jsonv2 go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/netproxyctl" ./cmd/netproxyctl
-          }
-          use_stub() {
-            rm -rf ./* && cp -r "$RUNNER_TEMP/netproxy.orig/." .
-            f=internal/telemetry/telemetry.go
-            [ -f "$f" ] || { echo "找不到 $f，官方可能改了统计代码的位置，需要重新适配"; exit 1; }
-            cat > "$f" <<'GO'
+          f=internal/telemetry/telemetry.go
+          [ -f "$f" ] || { echo "找不到 $f，官方可能改了统计代码的位置，需要重新适配"; exit 1; }
+          rm internal/telemetry/*.go
+          cat > "$f" <<'GO'
           // Package telemetry 是去统计版的空实现：不收集设备信息，不写状态文件，不发起任何网络请求。
           package telemetry
 
@@ -322,47 +163,57 @@ jobs:
           func (r *Reporter) Notify()                                                  {}
           func (r *Reporter) Run(context.Context, func() bool, func())                 {}
           GO
-            rm -f internal/telemetry/*_test.go
-            build
-          }
-          mode="${{ steps.strip.outputs.mode }}"
+
+      - name: 编译（不注入统计凭据）
+        id: build
+        if: steps.chk.outputs.skip != 'true'
+        working-directory: upstream/src/native/netproxy
+        run: |
+          # 8.8.0 起主程序叫 netproxyd，更早的版本叫 netproxyctl
+          if [ -d cmd/netproxyd ]; then bin=netproxyd
+          elif [ -d cmd/netproxyctl ]; then bin=netproxyctl
+          else echo "找不到主程序目录，官方又改结构了。cmd 下现有："; ls cmd; exit 1
+          fi
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+
           if grep -rnIE "phc_[A-Za-z0-9]{20,}" ../../.. | grep -v _test.go; then
-            echo "源码里有写死的 key，需要改用方案 B"; exit 1
+            echo "源码里有写死的 key，需要重新适配"; exit 1
           fi
-          if [ "$mode" = full ]; then
-            build || { echo "::warning::整体删除后编译失败，改用空实现"; mode=stub; use_stub; }
-          elif [ "$mode" = stub ]; then
-            use_stub
-          else
-            build
+
+          # 官方较新的版本启用了 CGO，需要用它指定的 NDK 编译器；旧版本不用
+          export CGO_ENABLED=0
+          if [ -f ../../../.github/scripts/android-cc.mjs ]; then
+            CC="$(env -u GH_TOKEN node ../../../.github/scripts/android-cc.mjs)"
+            export CC CGO_ENABLED=1
           fi
-          echo "统计代码处理方式: $mode"
-          BIN="$RUNNER_TEMP/netproxyctl"
-          if grep -a -q -i -E "posthog|phc_[A-Za-z0-9]{20,}" "$BIN"; then
+          echo "编译 $bin，CGO_ENABLED=$CGO_ENABLED"
+
+          build() {
+            GOOS=android GOARCH=arm64 go build -trimpath -buildvcs=false -pgo=auto \
+              -ldflags "-s -w -buildid=" -o "$RUNNER_TEMP/$bin" "./cmd/$bin"
+          }
+          build || GOEXPERIMENT=jsonv2 build
+
+          if grep -a -q -i -E "posthog|phc_[A-Za-z0-9]{20,}" "$RUNNER_TEMP/$bin"; then
             echo "产物里仍有统计地址或 key"; exit 1
           fi
-          if grep -a -q -E "telemetry\.(readDeviceID|hashDeviceID|readCompatibility|newUploadClient)" "$BIN"; then
+          if grep -a -q -E "telemetry\.(readDeviceID|hashDeviceID|readCompatibility|newUploadClient)" "$RUNNER_TEMP/$bin"; then
             echo "产物里仍有设备信息收集或上传代码"; exit 1
-          fi
-          if [ "$mode" = full ] && grep -a -q -E "internal/telemetry|telemetry\.upload|telemetry\.lock" "$BIN"; then
-            echo "产物里仍有统计相关残留"; exit 1
           fi
 
       - name: 替换并发布
         if: steps.chk.outputs.skip != 'true'
         run: |
-          NAME="${{ steps.chk.outputs.name }}"
           REL="${{ steps.chk.outputs.rel }}"
+          BIN="${{ steps.build.outputs.bin }}"
           OFFICIAL="$(ls official/NetProxy_*.zip | head -1)"
           BASE="$(basename "$OFFICIAL")"
-          # 文件名沿用官方的，在 NetProxy_ 后面加 notelemetry_（正式版和每夜版一样）
-          # NetProxy_v8.7.0_1100.zip -> NetProxy_notelemetry_v8.7.0_1100.zip
-          # NetProxy_v8.7.0_1101.zip -> NetProxy_notelemetry_v8.7.0_1101.zip
+          # NetProxy_v8.8.0_1100.zip -> NetProxy_notelemetry_v8.8.0_1100.zip
           OUT="NetProxy_notelemetry_${BASE#NetProxy_}"
-          python3 - "$OFFICIAL" "$RUNNER_TEMP/netproxyctl" "$OUT" <<'PY'
+          python3 - "$OFFICIAL" "$RUNNER_TEMP/$BIN" "$OUT" "bin/$BIN" <<'PY'
           import sys, zipfile
           from pkg import read_entry
-          src, newbin, dst = sys.argv[1:4]
+          src, newbin, dst, target = sys.argv[1:5]
 
           def strip_lock(data):
               # 去掉安装脚本里为统计创建的锁文件（统计代码已删除，没有人再用它）
@@ -379,7 +230,7 @@ jobs:
               for i in zin.infolist():
                   if i.is_dir(): continue
                   n = i.filename
-                  if n == 'bin/netproxyctl':
+                  if n == target:
                       data = open(newbin, 'rb').read(); found = True
                   elif n == 'customize.sh':
                       data = strip_lock(read_entry(src, n))
@@ -389,14 +240,14 @@ jobs:
                   exe = n.startswith('bin/') or n.endswith('.sh') or n in ('netproxyctl', 'META-INF/com/google/android/update-binary')
                   zi.external_attr = (0o755 if exe else 0o644) << 16
                   zout.writestr(zi, data)
-          if not found: raise SystemExit('官方 zip 里没有 bin/netproxyctl')
+          if not found: raise SystemExit('官方 zip 里没有 ' + target)
           PY
           sha256sum "$OUT"
 
           # 发布说明：去统计说明 + 官方更新日志
           {
             echo "基于官方 ${{ steps.up.outputs.tag }}，源码提交 ${{ steps.commit.outputs.sha }}。"
-            echo "仅替换 bin/netproxyctl，编译时未注入统计凭据。"
+            echo "仅替换 bin/$BIN，编译时未注入统计凭据。"
             echo
             echo "---"
             echo
@@ -408,23 +259,21 @@ jobs:
           # 同名 release 已存在（每夜版有新提交 / 强制重建）：先删掉再建，tag 一并重建
           gh release delete "$REL" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
 
-          # 标题沿用官方 release 的标题，后面加（去统计）；官方没写标题就用 tag
           TITLE="$(cat official_title.txt 2>/dev/null || true)"
           [ -n "$TITLE" ] || TITLE="${{ steps.up.outputs.tag }}"
 
-          # 列表顺序：GitHub 按 tag 所指提交的日期排序。直接建 tag 会指向本仓库最新提交，
-          # 谁最后构建谁排最前，旧版本会插到新版本上面。这里改成：造一个提交，日期取
-          # 官方 release 的发布时间（每夜版取当前时间，始终排在最前），再让 tag 指向它
+          # 列表顺序：GitHub 按 tag 所指提交的日期排序。造一个提交，日期取官方 release 的
+          # 发布时间（每夜版取当前时间，始终排在最前），再让 tag 指向它
           DATE="$(cat official_date.txt 2>/dev/null || true)"
           if [ "${{ matrix.channel }}" = nightly ] || [ -z "$DATE" ]; then
             DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           fi
           BRANCH="$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)"
-          BASE="$(gh api "repos/$GITHUB_REPOSITORY/commits/$BRANCH" --jq .sha)"
-          TREE="$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$BASE" --jq .tree.sha)"
+          HEAD_SHA="$(gh api "repos/$GITHUB_REPOSITORY/commits/$BRANCH" --jq .sha)"
+          TREE="$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$HEAD_SHA" --jq .tree.sha)"
           WHO="github-actions[bot]"; MAIL="41898282+github-actions[bot]@users.noreply.github.com"
           COMMIT="$(gh api "repos/$GITHUB_REPOSITORY/git/commits" \
-            -f message="NetProxy ${REL}" -f tree="$TREE" -f "parents[]=$BASE" \
+            -f message="NetProxy ${REL}" -f tree="$TREE" -f "parents[]=$HEAD_SHA" \
             -f "author[name]=$WHO" -f "author[email]=$MAIL" -f "author[date]=$DATE" \
             -f "committer[name]=$WHO" -f "committer[email]=$MAIL" -f "committer[date]=$DATE" \
             --jq .sha)"
@@ -439,3 +288,12 @@ jobs:
           gh release create "$REL" "$OUT" --repo "$GITHUB_REPOSITORY" $EXTRA \
             --title "${TITLE}（去统计）" \
             --notes-file notes.md
+
+      - name: 主页显示最高的正式版
+        run: |
+          # 按版本号取最高的正式版标为 Latest，手动构建旧版不会影响主页
+          top="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-pre-releases --exclude-drafts --limit 100 --json tagName -q '.[].tagName' | grep '^v' | sort -V | tail -1)"
+          if [ -n "$top" ]; then
+            gh release edit "$top" --repo "$GITHUB_REPOSITORY" --latest
+            echo "Latest -> $top"
+          fi
