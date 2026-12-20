@@ -123,15 +123,32 @@ jobs:
           curl -fL --retry 5 -o src.tgz "https://codeload.github.com/Fanju6/NetProxy-Magisk/tar.gz/${{ steps.commit.outputs.sha }}"
           tar -xzf src.tgz -C upstream --strip-components=1
 
+      - name: 定位 Go 源码目录
+        id: src
+        if: steps.chk.outputs.skip != 'true'
+        run: |
+          # 官方挪过目录：8.9.2 及更早在 src/native/netproxy，8.9.3 起在 src/netproxyd
+          dir=""
+          for d in src/netproxyd src/native/netproxy; do
+            [ -f "upstream/$d/go.mod" ] && { dir="$d"; break; }
+          done
+          if [ -z "$dir" ]; then
+            f="$(find upstream -name go.mod -not -path '*/testdata/*' -not -path '*/node_modules/*' | head -1)"
+            [ -n "$f" ] && dir="$(dirname "${f#upstream/}")"
+          fi
+          [ -n "$dir" ] || { echo "找不到 go.mod，官方又改结构了。upstream 顶层："; ls upstream upstream/src; exit 1; }
+          echo "Go 源码目录: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
       - uses: actions/setup-go@v5
         if: steps.chk.outputs.skip != 'true'
         with:
-          go-version-file: upstream/src/native/netproxy/go.mod
+          go-version-file: upstream/${{ steps.src.outputs.dir }}/go.mod
           cache: false
 
       - name: 把统计代码换成空实现
         if: steps.chk.outputs.skip != 'true'
-        working-directory: upstream/src/native/netproxy
+        working-directory: upstream/${{ steps.src.outputs.dir }}
         run: |
           if [ ! -d internal/telemetry ]; then
             # 目录不在不代表没有统计（可能只是挪了位置），后面还会检查产物
@@ -141,7 +158,9 @@ jobs:
           f=internal/telemetry/telemetry.go
           [ -f "$f" ] || { echo "找不到 $f，官方可能改了统计代码的位置，需要重新适配"; exit 1; }
           rm internal/telemetry/*.go
-          cat > "$f" <<'GO'
+          mod="$(awk '/^module / { print $2; exit }' go.mod | tr -d '\r')"
+          [ -n "$mod" ] || { echo "读不出 go.mod 的 module 名"; exit 1; }
+          cat > "$f" <<GO
           // Package telemetry 是去统计版的空实现：不收集设备信息，不写状态文件，不发起任何网络请求。
           package telemetry
 
@@ -149,7 +168,7 @@ jobs:
           	"context"
           	"time"
 
-          	"github.com/Fanju6/NetProxy-Magisk/src/native/netproxy/internal/paths"
+          	"$mod/internal/paths"
           )
 
           // Reporter 只是占位类型，所有方法都是空操作。
@@ -167,7 +186,7 @@ jobs:
       - name: 编译（不注入统计凭据）
         id: build
         if: steps.chk.outputs.skip != 'true'
-        working-directory: upstream/src/native/netproxy
+        working-directory: upstream/${{ steps.src.outputs.dir }}
         run: |
           # 8.8.0 起主程序叫 netproxyd，更早的版本叫 netproxyctl
           if [ -d cmd/netproxyd ]; then bin=netproxyd
@@ -176,14 +195,15 @@ jobs:
           fi
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
 
-          if grep -rnIE "phc_[A-Za-z0-9]{20,}" ../../.. | grep -v _test.go; then
+          if grep -rnIE "phc_[A-Za-z0-9]{20,}" "$GITHUB_WORKSPACE/upstream" | grep -v _test.go; then
             echo "源码里有写死的 key，需要重新适配"; exit 1
           fi
 
           # 官方较新的版本启用了 CGO，需要用它指定的 NDK 编译器；旧版本不用
           export CGO_ENABLED=0
-          if [ -f ../../../.github/scripts/android-cc.mjs ]; then
-            CC="$(env -u GH_TOKEN node ../../../.github/scripts/android-cc.mjs)"
+          cc_script="$GITHUB_WORKSPACE/upstream/.github/scripts/android-cc.mjs"
+          if [ -f "$cc_script" ]; then
+            CC="$(env -u GH_TOKEN node "$cc_script")"
             export CC CGO_ENABLED=1
           fi
           echo "编译 $bin，CGO_ENABLED=$CGO_ENABLED"
