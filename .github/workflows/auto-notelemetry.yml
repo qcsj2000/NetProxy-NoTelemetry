@@ -80,12 +80,18 @@ jobs:
           apk = zipfile.ZipFile(io.BytesIO(read_entry(official, 'NetProxy.apk')))
           manifest = apk.read('AndroidManifest.xml')
           m = re.search(rb'ci\.([0-9a-f]{7,40})', manifest) or re.search(rb'c\x00i\x00\.\x00((?:[0-9a-f]\x00){7,40})', manifest)
-          if not m: raise SystemExit('官方 APK 的 versionName 里没有提交号')
-          sha = m.group(1).replace(b'\x00', b'').decode()
+          sha = m.group(1).replace(b'\x00', b'').decode() if m else ''
           open('commit.txt', 'w').write(sha)
-          print('源码提交:', sha)
+          print('源码提交:', sha or '（APK 里没有）')
           PY
-          echo "sha=$(cat commit.txt)" >> "$GITHUB_OUTPUT"
+          sha="$(cat commit.txt)"
+          if [ -z "$sha" ]; then
+            # 官方 APK 没写提交号：正式版按 tag 查；每夜版的 tag 会移动，取当前指向的提交
+            sha="$(gh api "repos/Fanju6/NetProxy-Magisk/commits/${{ steps.up.outputs.tag }}" --jq .sha)"
+            echo "按 tag 查到源码提交: $sha"
+          fi
+          [ -n "$sha" ] || { echo "查不到源码提交号"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: 判断是否已处理
         id: chk
@@ -166,7 +172,6 @@ jobs:
 
           import (
           	"context"
-          	"time"
 
           	"$mod/internal/paths"
           )
@@ -174,13 +179,19 @@ jobs:
           // Reporter 只是占位类型，所有方法都是空操作。
           type Reporter struct{}
 
+          // 官方时不时给这些方法加参数（8.9 到 9.0 就加过），这里用可变参数接住，不管几个参数都能编过。
           // New 永远返回 nil，调用方对 nil 上报器已做空操作处理。
-          func New(paths.Layout) *Reporter { return nil }
+          func New(...any) *Reporter { return nil }
 
-          func (r *Reporter) RecordActive(time.Time) (bool, error)                     { return false, nil }
-          func (r *Reporter) RecordStart(time.Time, time.Duration, string, bool) error { return nil }
-          func (r *Reporter) Notify()                                                  {}
-          func (r *Reporter) Run(context.Context, func() bool, func())                 {}
+          func (r *Reporter) RecordActive(...any) (bool, error) { return false, nil }
+          func (r *Reporter) RecordStart(...any) error          { return nil }
+          func (r *Reporter) RecordExit(...any) error           { return nil }
+
+          // 下面两个要满足 worker 里的接口，签名必须和官方一致。
+          func (r *Reporter) Notify()                                  {}
+          func (r *Reporter) Run(context.Context, func() bool, func()) {}
+
+          var _ = paths.Layout{}
           GO
 
       - name: 编译（不注入统计凭据）
@@ -195,7 +206,7 @@ jobs:
           fi
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
 
-          if grep -rnIE "phc_[A-Za-z0-9]{20,}" "$GITHUB_WORKSPACE/upstream" | grep -v _test.go; then
+          if grep -rnIE "phc_[A-Za-z0-9]{20,}" --include=*.go . | grep -v _test.go; then
             echo "源码里有写死的 key，需要重新适配"; exit 1
           fi
 
@@ -208,9 +219,15 @@ jobs:
           fi
           echo "编译 $bin，CGO_ENABLED=$CGO_ENABLED"
 
+          ver=""; [ -f "$GITHUB_WORKSPACE/upstream/VERSION" ] && ver="v$(tr -d '[:space:]' < "$GITHUB_WORKSPACE/upstream/VERSION")"
+          [ -n "$ver" ] || ver="${{ steps.up.outputs.tag }}"
+          # 官方的 build 号 = 提交数，就是安装包文件名最后那段数字
+          cnt="$(ls "$GITHUB_WORKSPACE"/official/NetProxy_*.zip | head -1 | sed -E 's/.*_([0-9]+)\.zip$/\1/')"
+          case "$cnt" in ''|*[!0-9]*) cnt=0 ;; esac
+          echo "版本 $ver，build $cnt"
           build() {
             GOOS=android GOARCH=arm64 go build -trimpath -buildvcs=false -pgo=auto \
-              -ldflags "-s -w -buildid=" -o "$RUNNER_TEMP/$bin" "./cmd/$bin"
+              -ldflags "-s -w -buildid= -X main.version=$ver -X main.build=$cnt" -o "$RUNNER_TEMP/$bin" "./cmd/$bin"
           }
           build || GOEXPERIMENT=jsonv2 build
 
