@@ -176,6 +176,13 @@ jobs:
           	"$mod/internal/paths"
           )
 
+          // 官方别处会读这几个变量（9.2.1 起“内核信息”页要显示 CoreVersion），删了会编译失败。
+          // 前三个永远是空的，CoreVersion 只用于显示内核版本，不会被上报。
+          var ProjectToken, IngestionHost, Channel, CoreVersion string
+
+          // ValidCredentials 永远返回 false：没有统计凭据。
+          func ValidCredentials(string, string) bool { return false }
+
           // Reporter 只是占位类型，所有方法都是空操作。
           type Reporter struct{}
 
@@ -219,6 +226,15 @@ jobs:
           fi
           echo "编译 $bin，CGO_ENABLED=$CGO_ENABLED"
 
+          # 内核版本只用于“内核信息”页显示；官方在构建时从 .github/resources.json 注入，这里照做
+          mod="$(awk '/^module / { print $2; exit }' go.mod | tr -d '\r')"
+          corever=""
+          if [ -f "$GITHUB_WORKSPACE/upstream/.github/resources.json" ]; then
+            corever="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['singBox']['currentVersion'])" "$GITHUB_WORKSPACE/upstream/.github/resources.json" 2>/dev/null || true)"
+          fi
+          case "$corever" in v[0-9]*) ;; *) corever="" ;; esac
+          core_flag=""; [ -n "$corever" ] && core_flag="-X $mod/internal/telemetry.CoreVersion=$corever"
+          echo "内核版本: ${corever:-未知}"
           ver=""; [ -f "$GITHUB_WORKSPACE/upstream/VERSION" ] && ver="v$(tr -d '[:space:]' < "$GITHUB_WORKSPACE/upstream/VERSION")"
           [ -n "$ver" ] || ver="${{ steps.up.outputs.tag }}"
           # 官方的 build 号 = 提交数，就是安装包文件名最后那段数字
@@ -227,7 +243,7 @@ jobs:
           echo "版本 $ver，build $cnt"
           build() {
             GOOS=android GOARCH=arm64 go build -trimpath -buildvcs=false -pgo=auto \
-              -ldflags "-s -w -buildid= -X main.version=$ver -X main.build=$cnt" -o "$RUNNER_TEMP/$bin" "./cmd/$bin"
+              -ldflags "-s -w -buildid= -X main.version=$ver -X main.build=$cnt $core_flag" -o "$RUNNER_TEMP/$bin" "./cmd/$bin"
           }
           build || GOEXPERIMENT=jsonv2 build
 
