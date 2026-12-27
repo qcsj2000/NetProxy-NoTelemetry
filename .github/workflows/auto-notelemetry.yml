@@ -76,13 +76,20 @@ jobs:
           python3 - <<'PY'
           import re, glob, io, zipfile
           from pkg import read_entry
-          official = glob.glob('official/NetProxy_*.zip')[0]
-          apk = zipfile.ZipFile(io.BytesIO(read_entry(official, 'NetProxy.apk')))
-          manifest = apk.read('AndroidManifest.xml')
-          m = re.search(rb'ci\.([0-9a-f]{7,40})', manifest) or re.search(rb'c\x00i\x00\.\x00((?:[0-9a-f]\x00){7,40})', manifest)
+          # 官方 9.2.1 起同时发布完整版和 Lite 版，只有完整版里有管理器 APK；逐个包找
+          manifest = None
+          for official in sorted(glob.glob('official/NetProxy_*.zip')):
+              try:
+                  manifest = zipfile.ZipFile(io.BytesIO(read_entry(official, 'NetProxy.apk'))).read('AndroidManifest.xml')
+                  break
+              except KeyError:
+                  continue
+          m = None
+          if manifest:
+              m = re.search(rb'ci\.([0-9a-f]{7,40})', manifest) or re.search(rb'c\x00i\x00\.\x00((?:[0-9a-f]\x00){7,40})', manifest)
           sha = m.group(1).replace(b'\x00', b'').decode() if m else ''
           open('commit.txt', 'w').write(sha)
-          print('源码提交:', sha or '（APK 里没有）')
+          print('源码提交:', sha or '（包里没有 APK 或读不到提交号）')
           PY
           sha="$(cat commit.txt)"
           if [ -z "$sha" ]; then
@@ -238,7 +245,7 @@ jobs:
           ver=""; [ -f "$GITHUB_WORKSPACE/upstream/VERSION" ] && ver="v$(tr -d '[:space:]' < "$GITHUB_WORKSPACE/upstream/VERSION")"
           [ -n "$ver" ] || ver="${{ steps.up.outputs.tag }}"
           # 官方的 build 号 = 提交数，就是安装包文件名最后那段数字
-          cnt="$(ls "$GITHUB_WORKSPACE"/official/NetProxy_*.zip | head -1 | sed -E 's/.*_([0-9]+)\.zip$/\1/')"
+          cnt="$(basename "$(ls "$GITHUB_WORKSPACE"/official/NetProxy_*.zip | head -1)" | sed -E 's/^NetProxy_[^_]*_([0-9]+).*\.zip$/\1/')"
           case "$cnt" in ''|*[!0-9]*) cnt=0 ;; esac
           echo "版本 $ver，build $cnt"
           build() {
@@ -259,11 +266,8 @@ jobs:
         run: |
           REL="${{ steps.chk.outputs.rel }}"
           BIN="${{ steps.build.outputs.bin }}"
-          OFFICIAL="$(ls official/NetProxy_*.zip | head -1)"
-          BASE="$(basename "$OFFICIAL")"
-          # NetProxy_v8.8.0_1100.zip -> NetProxy_notelemetry_v8.8.0_1100.zip
-          OUT="NetProxy_notelemetry_${BASE#NetProxy_}"
-          python3 - "$OFFICIAL" "$RUNNER_TEMP/$BIN" "$OUT" "bin/$BIN" <<'PY'
+          # 官方 9.2.1 起每个版本有两个 Android 包：完整版和 Lite 版（_lite），都替换
+          cat > repack.py <<'PY'
           import sys, zipfile
           from pkg import read_entry
           src, newbin, dst, target = sys.argv[1:5]
@@ -295,7 +299,16 @@ jobs:
                   zout.writestr(zi, data)
           if not found: raise SystemExit('官方 zip 里没有 ' + target)
           PY
-          sha256sum "$OUT"
+          OUTS=()
+          for OFFICIAL in official/NetProxy_*.zip; do
+            BASE="$(basename "$OFFICIAL")"
+            # NetProxy_v9.2.2_1234_android_arm64.zip -> NetProxy_notelemetry_v9.2.2_1234_android_arm64.zip
+            OUT="NetProxy_notelemetry_${BASE#NetProxy_}"
+            python3 repack.py "$OFFICIAL" "$RUNNER_TEMP/$BIN" "$OUT" "bin/$BIN"
+            sha256sum "$OUT"
+            OUTS+=("$OUT")
+          done
+          [ "${#OUTS[@]}" -gt 0 ] || { echo "没有可处理的官方安装包"; exit 1; }
 
           # 发布说明：去统计说明 + 官方更新日志
           {
@@ -338,7 +351,7 @@ jobs:
           [ "${{ matrix.channel }}" = nightly ] && EXTRA="--prerelease"
           # 手动指定的版本可能比最新版旧，不能把它标成 Latest
           [ -n "${{ inputs.tag }}" ] && EXTRA="$EXTRA --latest=false"
-          gh release create "$REL" "$OUT" --repo "$GITHUB_REPOSITORY" $EXTRA \
+          gh release create "$REL" "${OUTS[@]}" --repo "$GITHUB_REPOSITORY" $EXTRA \
             --title "${TITLE}（去统计）" \
             --notes-file notes.md
 
